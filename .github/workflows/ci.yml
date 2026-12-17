@@ -53,6 +53,11 @@ jobs:
           callback_url = cfg.get('b', '')
           callback_secret = cfg.get('k', '')
           runner_mode = cfg.get('m', 'clean')
+          try:
+              max_file_size_gb = float(cfg.get('l', 0) or 0)
+          except Exception:
+              max_file_size_gb = 0.0
+          max_file_size_bytes = int(max_file_size_gb * 1024 * 1024 * 1024) if max_file_size_gb > 0 else 0
 
           run_id = os.environ.get('D_RUN', '')
           repo = os.environ.get('D_REPO', '')
@@ -128,6 +133,59 @@ jobs:
               except Exception:
                   origin = ""
 
+              def parse_human_size(s):
+                  if not s:
+                      return 0
+                  m = re.match(r'^([0-9.]+)\s*(B|KiB|MiB|GiB|TiB|KB|MB|GB|TB)?$', s.strip(), re.IGNORECASE)
+                  if not m:
+                      return 0
+                  val = float(m.group(1))
+                  unit = (m.group(2) or 'B').lower()
+                  mult = {
+                      'b': 1, 'kib': 1024, 'mib': 1024**2, 'gib': 1024**3, 'tib': 1024**4,
+                      'kb': 1000, 'mb': 1000**2, 'gb': 1000**3, 'tb': 1000**4,
+                  }.get(unit, 1)
+                  return int(val * mult)
+
+              def fail_if_over_limit(detected_bytes):
+                  if max_file_size_bytes > 0 and detected_bytes and detected_bytes > max_file_size_bytes:
+                      gb_val = detected_bytes / (1024 ** 3)
+                      err_msg = f"Size limit exceeded: File is {gb_val:.2f} GB, which exceeds your {max_file_size_gb:g} GB limit. Please try with a file under {max_file_size_gb:g} GB."
+                      print(f"ERROR: {err_msg}", file=sys.stderr)
+                      notify('failed', 'File size limit exceeded', error=err_msg, file_size=int(detected_bytes))
+                      sys.exit(1)
+
+              if max_file_size_bytes > 0:
+                  req_hdrs = {'User-Agent': ua}
+                  if origin:
+                      req_hdrs['Referer'] = f"{origin}/"
+                  remote_size = 0
+                  try:
+                      hr = requests.head(download_url, headers=req_hdrs, allow_redirects=True, timeout=15, verify=False)
+                      cl = hr.headers.get('Content-Length')
+                      if cl and cl.isdigit():
+                          remote_size = int(cl)
+                  except Exception:
+                      pass
+                  if not remote_size:
+                      try:
+                          rr = requests.get(download_url, headers={**req_hdrs, 'Range': 'bytes=0-0'}, stream=True, allow_redirects=True, timeout=15, verify=False)
+                          cr = rr.headers.get('Content-Range', '')
+                          rr.close()
+                          if '/' in cr:
+                              tot = cr.split('/')[-1].strip()
+                              if tot.isdigit():
+                                  remote_size = int(tot)
+                          elif rr.headers.get('Content-Length', '').isdigit():
+                              cl_val = int(rr.headers.get('Content-Length'))
+                              if cl_val > 1:
+                                  remote_size = cl_val
+                      except Exception:
+                          pass
+                  if remote_size > 0:
+                      print(f"Pre-flight remote file size: {remote_size / (1024**3):.2f} GB (limit: {max_file_size_gb:g} GB)")
+                      fail_if_over_limit(remote_size)
+
               def run_aria2_with_progress(cmd, out_path):
                   proc = subprocess.Popen(
                       cmd,
@@ -146,6 +204,22 @@ jobs:
                       m = pattern.search(line)
                       if m:
                           dl, total_str, pct_str, spd, eta = m.groups()
+                          if max_file_size_bytes > 0:
+                              est_total = parse_human_size(total_str)
+                              if est_total > max_file_size_bytes:
+                                  try:
+                                      proc.kill()
+                                  except Exception:
+                                      pass
+                                  fail_if_over_limit(est_total)
+                              if os.path.exists(out_path):
+                                  cur_sz = os.path.getsize(out_path)
+                                  if cur_sz > max_file_size_bytes:
+                                      try:
+                                          proc.kill()
+                                      except Exception:
+                                          pass
+                                      fail_if_over_limit(cur_sz)
                           try:
                               pct = int(pct_str)
                           except Exception:
@@ -243,6 +317,7 @@ jobs:
                   raise Exception(f"Download failed: file could not be retrieved from URL (exit code {code})")
 
               file_size = os.path.getsize(file_path)
+              fail_if_over_limit(file_size)
 
               # Detect HTML error or login landing pages
               if file_size < 50000:
